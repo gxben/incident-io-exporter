@@ -26,9 +26,11 @@ package collector
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -45,6 +47,75 @@ type Options struct {
 	PollTimeout  time.Duration // upper bound for one source's poll, pagination included
 	Disabled     []string      // source names not to poll
 	Version      string
+
+	// AlertAttributes are the alert attributes exported as labels of
+	// incidentio_alert_info, each as alert_<Label>.
+	AlertAttributes []LabelMap
+	// AlertPayloadLabels are keys read from the alert's Labels-typed
+	// attribute (LabelsAttribute), each exported as alert_<Label>.
+	AlertPayloadLabels []LabelMap
+	LabelsAttribute    string
+	// AlertInfoLimit caps the incidentio_alert_info series (0: no cap).
+	AlertInfoLimit int
+	// IncidentFields are the incident custom fields (by name) exported by
+	// incidentio_incident_field_info.
+	IncidentFields []string
+}
+
+// LabelMap maps an incident.io attribute (or payload label) name to the
+// suffix of the Prometheus label it is exported as (alert_<Label>).
+type LabelMap struct {
+	Name  string
+	Label string
+}
+
+// ParseLabelMaps parses "name[=label],..." into LabelMaps. Labels are
+// sanitised to [a-zA-Z0-9_] and must be unique, also against the fixed
+// labels of incidentio_alert_info.
+func ParseLabelMaps(spec string, taken map[string]bool) ([]LabelMap, error) {
+	var out []LabelMap
+	for item := range strings.SplitSeq(spec, ",") {
+		item = strings.TrimSpace(item)
+		if item == "" {
+			continue
+		}
+		name, label, found := strings.Cut(item, "=")
+		name = strings.TrimSpace(name)
+		if !found {
+			label = name
+		}
+		label = sanitizeLabel(strings.TrimSpace(label))
+		if name == "" || label == "" {
+			return nil, fmt.Errorf("invalid entry %q", item)
+		}
+		full := "alert_" + label
+		if taken[full] {
+			return nil, fmt.Errorf("label %s used twice", full)
+		}
+		taken[full] = true
+		out = append(out, LabelMap{Name: name, Label: label})
+	}
+	return out, nil
+}
+
+// ReservedAlertLabels returns the fixed labels of incidentio_alert_info, to
+// seed ParseLabelMaps.
+func ReservedAlertLabels() map[string]bool {
+	m := map[string]bool{}
+	for _, l := range alertInfoLabels {
+		m[l] = true
+	}
+	return m
+}
+
+func sanitizeLabel(s string) string {
+	b := []byte(strings.ToLower(s))
+	for i, c := range b {
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			b[i] = '_'
+		}
+	}
+	return string(b)
 }
 
 // source is one independently polled slice of the API.
@@ -92,7 +163,14 @@ func New(api incident.ClientWithResponsesInterface, opts Options) *Collector {
 		state:           map[string]*sourceState{},
 		alertSources:    map[string]alertSourceRef{},
 		escalationPaths: map[string]string{},
-		d:               newDescs(),
+	}
+	var extra []string
+	for _, m := range append(slices.Clone(opts.AlertAttributes), opts.AlertPayloadLabels...) {
+		extra = append(extra, "alert_"+m.Label)
+	}
+	c.d = newDescs(extra)
+	if c.opts.LabelsAttribute == "" {
+		c.opts.LabelsAttribute = "labels"
 	}
 	all := []source{
 		// Slow first: the fast sources resolve names from them.

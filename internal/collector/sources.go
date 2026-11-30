@@ -16,8 +16,12 @@ package collector
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"slices"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	incident "github.com/incident-io/sdk-go"
@@ -123,6 +127,7 @@ func (c *Collector) pollIncidents(ctx context.Context) ([]prometheus.Metric, err
 					gauge(c.d.incidentInfo, 1, inc.Id, inc.Reference, inc.Name, category, inc.IncidentStatus.Name, severity, itype, string(inc.Mode)),
 					gauge(c.d.incidentCreated, float64(inc.CreatedAt.Unix()), inc.Reference, severity),
 				)
+				out = append(out, c.incidentFields(inc)...)
 			}
 		}
 		if resp.JSON200.PaginationMeta == nil {
@@ -139,14 +144,118 @@ func (c *Collector) pollIncidents(ctx context.Context) ([]prometheus.Metric, err
 	return out, nil
 }
 
+// incidentFields returns one incidentio_incident_field_info series per value
+// of each configured custom field set on the incident.
+func (c *Collector) incidentFields(inc incident.IncidentV2) []prometheus.Metric {
+	if len(c.opts.IncidentFields) == 0 {
+		return nil
+	}
+	var out []prometheus.Metric
+	for _, e := range inc.CustomFieldEntries {
+		if !slices.Contains(c.opts.IncidentFields, e.CustomField.Name) {
+			continue
+		}
+		seen := map[string]bool{}
+		for _, v := range e.Values {
+			var s string
+			switch {
+			case v.ValueCatalogEntry != nil:
+				s = v.ValueCatalogEntry.Name
+			case v.ValueOption != nil:
+				s = v.ValueOption.Value
+			case v.ValueText != nil:
+				s = *v.ValueText
+			case v.ValueNumeric != nil:
+				s = *v.ValueNumeric
+			case v.ValueLink != nil:
+				s = *v.ValueLink
+			}
+			if s == "" || seen[s] {
+				continue
+			}
+			seen[s] = true
+			out = append(out, gauge(c.d.incidentFieldInfo, 1, inc.Reference, e.CustomField.Name, s))
+		}
+	}
+	return out
+}
+
 // ─── alerts and heartbeats ────────────────────────────────────────────────────
+
+// alertListPage is GET /v2/alerts decoded from the raw body: the SDK's
+// AlertV2 plus the alert's priority, which the API may return although the
+// published schema (and so the SDK) does not have it.
+type alertListPage struct {
+	Alerts []struct {
+		incident.AlertV2
+		Priority *struct {
+			Name string `json:"name"`
+		} `json:"priority,omitempty"`
+	} `json:"alerts"`
+	PaginationMeta *struct {
+		After *string `json:"after,omitempty"`
+	} `json:"pagination_meta,omitempty"`
+}
+
+// attributeValue returns an alert attribute's value as text: the literal,
+// else the label, else the catalog entry name; array values joined by ",".
+func attributeValue(e incident.AlertAttributeEntryV2) string {
+	one := func(v incident.AlertAttributeValueV2) string {
+		switch {
+		case v.Literal != nil:
+			return *v.Literal
+		case v.Label != nil:
+			return *v.Label
+		case v.CatalogEntry != nil:
+			return v.CatalogEntry.Name
+		}
+		return ""
+	}
+	if e.Value != nil {
+		return one(*e.Value)
+	}
+	if e.ArrayValue != nil {
+		var parts []string
+		for _, v := range *e.ArrayValue {
+			if s := one(v); s != "" {
+				parts = append(parts, s)
+			}
+		}
+		sort.Strings(parts)
+		return strings.Join(parts, ",")
+	}
+	return ""
+}
+
+// payloadLabels decodes a Labels-typed attribute value (a JSON object).
+func payloadLabels(raw string) map[string]string {
+	var m map[string]any
+	if json.Unmarshal([]byte(raw), &m) != nil {
+		return nil
+	}
+	out := make(map[string]string, len(m))
+	for k, v := range m {
+		if s, ok := v.(string); ok {
+			out[k] = s
+		} else {
+			out[k] = fmt.Sprint(v)
+		}
+	}
+	return out
+}
 
 func (c *Collector) pollAlerts(ctx context.Context) ([]prometheus.Metric, error) {
 	type agg struct {
 		count  float64
 		oldest time.Time
 	}
+	type info struct {
+		id, title, sourceID, priority string
+		created                       time.Time
+		extra                         []string
+	}
 	bySource := map[string]*agg{}
+	var infos []info
 
 	err := paginate(func(after *string) (*string, error) {
 		resp, err := c.api.AlertsV2ListWithResponse(ctx, &incident.AlertsV2ListParams{
@@ -157,10 +266,14 @@ func (c *Collector) pollAlerts(ctx context.Context) ([]prometheus.Metric, error)
 		if err != nil {
 			return nil, err
 		}
-		if resp.JSON200 == nil {
+		if resp.StatusCode() != 200 {
 			return nil, apiError("alerts", resp.StatusCode(), resp.Body)
 		}
-		for _, a := range resp.JSON200.Alerts {
+		var page alertListPage
+		if err := json.Unmarshal(resp.Body, &page); err != nil {
+			return nil, fmt.Errorf("alerts: decoding response: %w", err)
+		}
+		for _, a := range page.Alerts {
 			g := bySource[a.AlertSourceId]
 			if g == nil {
 				g = &agg{oldest: a.CreatedAt}
@@ -170,8 +283,31 @@ func (c *Collector) pollAlerts(ctx context.Context) ([]prometheus.Metric, error)
 			if a.CreatedAt.Before(g.oldest) {
 				g.oldest = a.CreatedAt
 			}
+
+			attrs := map[string]string{}
+			for _, e := range a.Attributes {
+				attrs[e.Attribute.Name] = attributeValue(e)
+			}
+			var labels map[string]string
+			if len(c.opts.AlertPayloadLabels) > 0 {
+				labels = payloadLabels(attrs[c.opts.LabelsAttribute])
+			}
+			in := info{id: a.Id, title: a.Title, sourceID: a.AlertSourceId, created: a.CreatedAt}
+			if a.Priority != nil {
+				in.priority = a.Priority.Name
+			}
+			for _, m := range c.opts.AlertAttributes {
+				in.extra = append(in.extra, attrs[m.Name])
+			}
+			for _, m := range c.opts.AlertPayloadLabels {
+				in.extra = append(in.extra, labels[m.Name])
+			}
+			infos = append(infos, in)
 		}
-		return resp.JSON200.PaginationMeta.After, nil
+		if page.PaginationMeta == nil {
+			return nil, nil
+		}
+		return page.PaginationMeta.After, nil
 	})
 	if err != nil {
 		return nil, err
@@ -191,6 +327,25 @@ func (c *Collector) pollAlerts(ctx context.Context) ([]prometheus.Metric, error)
 			gauge(c.d.alertOldestFiring, float64(g.oldest.Unix()), ref.name, ref.sourceType),
 		)
 	}
+	// Per-alert series, newest first when capped.
+	sort.Slice(infos, func(i, j int) bool { return infos[i].created.After(infos[j].created) })
+	dropped := 0
+	if limit := c.opts.AlertInfoLimit; limit > 0 && len(infos) > limit {
+		dropped = len(infos) - limit
+		infos = infos[:limit]
+	}
+	for _, in := range infos {
+		ref, ok := c.alertSources[in.sourceID]
+		if !ok {
+			ref = alertSourceRef{name: in.sourceID}
+		}
+		values := append([]string{in.id, in.title, ref.name, ref.sourceType, in.priority}, in.extra...)
+		out = append(out,
+			gauge(c.d.alertInfo, 1, values...),
+			gauge(c.d.alertCreated, float64(in.created.Unix()), in.id),
+		)
+	}
+	out = append(out, gauge(c.d.alertInfoDropped, float64(dropped)))
 	// Heartbeats: every heartbeat source gets a series, 1 while it has a
 	// firing alert (the API exposes no heartbeat state of its own).
 	for id, ref := range c.alertSources {

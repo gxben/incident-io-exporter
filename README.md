@@ -25,6 +25,7 @@ The exporter polls the incident.io API **in the background** and serves the last
 | `incidentio_incidents` | Gauge | `status_category`, `status`, `severity`, `incident_type`, `mode` | Incidents not closed (status category `triage`, `live`, `paused`, `learning`) |
 | `incidentio_incident_info` | Gauge | `incident_id`, `reference`, `name`, `status_category`, `status`, `severity`, `incident_type`, `mode` | 1 per incident still being handled (`triage`, `live`, `paused`) |
 | `incidentio_incident_created_timestamp_seconds` | Gauge | `reference`, `severity` | Creation time of each incident still being handled |
+| `incidentio_incident_field_info` | Gauge | `reference`, `incident_field`, `incident_field_value` | 1 per value of each custom field listed in `--incidentio.incident-fields`, for incidents still being handled |
 
 ### Alerts and heartbeats
 
@@ -32,8 +33,13 @@ The exporter polls the incident.io API **in the background** and serves the last
 |---|---|---|---|
 | `incidentio_alerts_firing` | Gauge | `alert_source`, `alert_source_type` | Firing alerts per alert source |
 | `incidentio_alert_oldest_firing_timestamp_seconds` | Gauge | `alert_source`, `alert_source_type` | Creation time of the oldest firing alert per source |
+| `incidentio_alert_info` | Gauge | `alert_id`, `alert_title`, `alert_source`, `alert_source_type`, `alert_priority`, + `alert_<label>` per configured attribute / payload label | 1 per firing alert (see below) |
+| `incidentio_alert_created_timestamp_seconds` | Gauge | `alert_id` | Creation time of each firing alert |
+| `incidentio_alert_info_dropped` | Gauge | — | Firing alerts left out of `incidentio_alert_info` by `--incidentio.alert-info-limit` |
 | `incidentio_heartbeat_expired` | Gauge | `alert_source` | 1 while the heartbeat alert source has a firing alert (it missed its pings); one series per heartbeat source |
 | `incidentio_heartbeat_interval_seconds` | Gauge | `alert_source` | Expected ping interval of the heartbeat |
+
+`incidentio_alert_info` carries the alert attributes listed in `--incidentio.alert-attributes` and the keys of the alert's `Labels` attribute listed in `--incidentio.alert-payload-labels`, each as `alert_<label>` (`name=label` renames). Every label is prefixed `alert_` so it can't collide with the labels a scraper or collector adds or overwrites (`platform`, `cluster`, `region`, `service`...). `alert_priority` is filled when the API returns the alert's priority (it is not in the published schema); when priority is derived from a payload label such as `severity`, export that label instead. Missing values are empty.
 
 The API has no heartbeat state of its own: a heartbeat is an alert source of type `heartbeat`, and a missed ping is a firing alert from it.
 
@@ -108,6 +114,9 @@ incidentio_heartbeat_expired == 1
 # Pages triggered for more than 15 minutes without acknowledgement
 time() - incidentio_escalation_created_timestamp_seconds{status="triggered"} > 900
 
+# Firing alerts per platform and severity (with --incidentio.alert-attributes=platform --incidentio.alert-payload-labels=severity)
+count by (alert_platform, alert_severity) (incidentio_alert_info)
+
 # Live incidents by severity
 sum by (severity) (incidentio_incidents{status_category="live"})
 
@@ -163,6 +172,11 @@ All flags:
 | `--incidentio.max-retries` | `4` | Retries on network errors, `429` and `5xx` (`Retry-After` honoured) |
 | `--incidentio.request-timeout` | `30s` | Timeout of a single HTTP request |
 | `--incidentio.disable-sources` | — | Comma-separated sources not to poll: `alert_sources`, `escalation_paths`, `teams`, `severities`, `users`, `follow_ups`, `incidents`, `alerts`, `escalations`, `oncall`, `maintenance_windows` |
+| `--incidentio.alert-attributes` | — | Alert attributes exported as `alert_<label>` labels of `incidentio_alert_info`, as `name[=label],...` |
+| `--incidentio.alert-payload-labels` | — | Keys of the alert's Labels-typed attribute exported the same way, as `key[=label],...` |
+| `--incidentio.alert-labels-attribute` | `labels` | Name of that Labels-typed attribute |
+| `--incidentio.alert-info-limit` | `1000` | Maximum `incidentio_alert_info` series, newest alerts kept; `0` for no limit |
+| `--incidentio.incident-fields` | — | Incident custom fields (by name) exported by `incidentio_incident_field_info` |
 | `--log.level` | `info` | `debug`, `info`, `warn`, `error` |
 | `--web.listen-address` | `:9429` | Address to expose metrics on |
 | `--web.telemetry-path` | `/metrics` | Path to expose metrics at |
@@ -235,6 +249,11 @@ Key chart values:
 | `incidentio.rateLimit` / `rateBurst` | `2` / `5` | Client-side API budget |
 | `incidentio.maxRetries` | `4` | Retries on network errors, `429` and `5xx` |
 | `incidentio.disableSources` | `[]` | Sources not to poll |
+| `incidentio.alertAttributes` | `[]` | `--incidentio.alert-attributes` entries |
+| `incidentio.alertPayloadLabels` | `[]` | `--incidentio.alert-payload-labels` entries |
+| `incidentio.alertLabelsAttribute` | `labels` | `--incidentio.alert-labels-attribute` |
+| `incidentio.alertInfoLimit` | `1000` | `--incidentio.alert-info-limit` |
+| `incidentio.incidentFields` | `[]` | `--incidentio.incident-fields` entries |
 | `serviceMonitor.enabled` | `false` | Create a Prometheus Operator `ServiceMonitor` |
 | `serviceMonitor.interval` / `scrapeTimeout` | `"60s"` / `"10s"` | Scrapes read the cached snapshot: short is fine |
 | `prometheusRule.enabled` | `false` | Create a Prometheus Operator `PrometheusRule` |

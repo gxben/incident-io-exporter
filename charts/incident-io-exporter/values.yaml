@@ -49,6 +49,21 @@ incidentio:
   # maintenance_windows.
   disableSources: []
 
+  # Per-alert series (incidentio_alert_info): the alert attributes, and the
+  # keys of the alert's Labels-typed attribute, exported as labels, each as
+  # alert_<label>. Entries are "name" or "name=label". The prefix keeps them
+  # clear of labels a collector may add or overwrite (platform, cluster...).
+  # Example: alertAttributes: [platform, environment, alertname=name]
+  #          alertPayloadLabels: [cluster, severity]
+  alertAttributes: []
+  alertPayloadLabels: []
+  alertLabelsAttribute: "labels"
+  # Cap on incidentio_alert_info series, newest alerts kept (0: no cap).
+  alertInfoLimit: 1000
+  # Incident custom fields (by name) exported by
+  # incidentio_incident_field_info, e.g. ["Affected platforms"].
+  incidentFields: []
+
 logLevel: info
 
 serviceAccount:

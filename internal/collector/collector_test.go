@@ -52,7 +52,14 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Two pages, to exercise pagination.
 		if q.Get("after") == "" {
 			_, _ = w.Write([]byte(`{"alerts":[
-				{"id":"a1","alert_source_id":"as-prom","status":"firing","title":"t","created_at":"2026-11-25T10:00:00Z"},
+				{"id":"a1","alert_source_id":"as-prom","status":"firing","title":"t","created_at":"2026-11-25T10:00:00Z",
+				 "priority":{"id":"p2","name":"High (P2)"},
+				 "attributes":[
+					{"attribute":{"id":"at1","name":"platform","type":"String","array":false,"required":false},"value":{"literal":"cdc-dev"}},
+					{"attribute":{"id":"at2","name":"alertname","type":"String","array":false,"required":false},"value":{"literal":"KubeClientErrors"}},
+					{"attribute":{"id":"at3","name":"team","type":"CatalogEntry","array":false,"required":false},"value":{"catalog_entry":{"id":"c1","catalog_type_id":"ct","name":"IPS SRE"}}},
+					{"attribute":{"id":"at4","name":"labels","type":"Labels","array":false,"required":false},"value":{"literal":"{\"cluster\":\"cdc-dev-euc1\",\"severity\":\"warning\"}"}}
+				 ]},
 				{"id":"a2","alert_source_id":"as-prom","status":"firing","title":"t","created_at":"2026-11-25T09:00:00Z"}
 			],"pagination_meta":{"page_size":2,"after":"a2"}}`))
 			return
@@ -69,7 +76,12 @@ func (f *fakeAPI) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			{"id":"i1","reference":"INC-1","name":"Payments down","mode":"standard","created_at":"2026-11-25T08:00:00Z",
 			 "incident_status":{"id":"s1","name":"Investigating","category":"live"},
 			 "severity":{"id":"sev1","name":"Critical","rank":1},
-			 "incident_type":{"id":"t1","name":"Default"}},
+			 "incident_type":{"id":"t1","name":"Default"},
+			 "custom_field_entries":[
+				{"custom_field":{"id":"cf1","name":"Affected platforms","description":"","field_type":"multi_select"},
+				 "values":[{"value_catalog_entry":{"id":"e1","name":"cdc-dev"}},{"value_catalog_entry":{"id":"e2","name":"bf-prod"}}]},
+				{"custom_field":{"id":"cf2","name":"Ignored","description":"","field_type":"text"},"values":[{"value_text":"x"}]}
+			 ]},
 			{"id":"i2","reference":"INC-2","name":"Old one","mode":"standard","created_at":"2026-11-20T08:00:00Z",
 			 "incident_status":{"id":"s2","name":"Post-incident","category":"learning"}}
 		],"pagination_meta":{"page_size":50}}`))
@@ -248,5 +260,66 @@ func TestDisabledSources(t *testing.T) {
 	}
 	if n := testutil.CollectAndCount(c, "incidentio_source_up"); n != len(SourceNames())-2 {
 		t.Errorf("source_up series = %d, want %d", n, len(SourceNames())-2)
+	}
+}
+
+func TestAlertAndIncidentFieldInfo(t *testing.T) {
+	srv := httptest.NewServer(&fakeAPI{})
+	t.Cleanup(srv.Close)
+	client, err := incident.New("k", incident.WithBaseURL(srv.URL))
+	if err != nil {
+		t.Fatal(err)
+	}
+	taken := ReservedAlertLabels()
+	attrs, err := ParseLabelMaps("platform, alertname=name, team, environment", taken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	labels, err := ParseLabelMaps("cluster,severity", taken)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := New(client, Options{
+		FastInterval: time.Hour, SlowInterval: time.Hour, PollTimeout: 5 * time.Second,
+		AlertAttributes: attrs, AlertPayloadLabels: labels, AlertInfoLimit: 2,
+		IncidentFields: []string{"Affected platforms"},
+	})
+	reg := prometheus.NewPedanticRegistry()
+	reg.MustRegister(c)
+	c.pollAll(context.Background(), true, true)
+
+	// a3 (newest) and a1 kept, a2 (oldest) dropped by the limit of 2.
+	expected := `
+# HELP incidentio_alert_info 1 per firing alert, with the alert attributes and payload labels the exporter is configured to export (prefixed alert_).
+# TYPE incidentio_alert_info gauge
+incidentio_alert_info{alert_cluster="",alert_environment="",alert_id="a3",alert_name="",alert_platform="",alert_priority="",alert_severity="",alert_source="heartbeat-infra-prod",alert_source_type="heartbeat",alert_team="",alert_title="Missed heartbeat"} 1
+incidentio_alert_info{alert_cluster="cdc-dev-euc1",alert_environment="",alert_id="a1",alert_name="KubeClientErrors",alert_platform="cdc-dev",alert_priority="High (P2)",alert_severity="warning",alert_source="alertmanager-infra-prod",alert_source_type="alertmanager",alert_team="IPS SRE",alert_title="t"} 1
+# HELP incidentio_alert_info_dropped Firing alerts left out of incidentio_alert_info because of --incidentio.alert-info-limit.
+# TYPE incidentio_alert_info_dropped gauge
+incidentio_alert_info_dropped 1
+# HELP incidentio_incident_field_info 1 per value of the configured custom fields of each open incident (triage, live or paused).
+# TYPE incidentio_incident_field_info gauge
+incidentio_incident_field_info{incident_field="Affected platforms",incident_field_value="bf-prod",reference="INC-1"} 1
+incidentio_incident_field_info{incident_field="Affected platforms",incident_field_value="cdc-dev",reference="INC-1"} 1
+`
+	if err := testutil.GatherAndCompare(reg, strings.NewReader(expected),
+		"incidentio_alert_info", "incidentio_alert_info_dropped", "incidentio_incident_field_info"); err != nil {
+		t.Fatal(err)
+	}
+	if n := testutil.CollectAndCount(c, "incidentio_alert_created_timestamp_seconds"); n != 2 {
+		t.Errorf("alert_created series = %d, want 2", n)
+	}
+}
+
+func TestParseLabelMaps(t *testing.T) {
+	if _, err := ParseLabelMaps("platform,platform", ReservedAlertLabels()); err == nil {
+		t.Error("duplicate label accepted")
+	}
+	if _, err := ParseLabelMaps("x=id", ReservedAlertLabels()); err == nil {
+		t.Error("label colliding with alert_id accepted")
+	}
+	m, err := ParseLabelMaps("service.name=Service-Name", ReservedAlertLabels())
+	if err != nil || len(m) != 1 || m[0].Name != "service.name" || m[0].Label != "service_name" {
+		t.Errorf("got %+v, %v", m, err)
 	}
 }

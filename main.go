@@ -52,6 +52,11 @@ func main() {
 		maxRetries   = flag.Int("incidentio.max-retries", 4, "Retries of a request on network errors, 429 and 5xx (Retry-After is honoured)")
 		reqTimeout   = flag.Duration("incidentio.request-timeout", 30*time.Second, "Timeout of a single HTTP request")
 		disabled     = flag.String("incidentio.disable-sources", "", "Comma-separated sources not to poll: "+strings.Join(collector.SourceNames(), ", "))
+		alertAttrs   = flag.String("incidentio.alert-attributes", "", "Comma-separated alert attributes exported as labels of incidentio_alert_info, as name[=label]; exported as alert_<label> (e.g. platform,environment,alertname=name)")
+		alertLabels  = flag.String("incidentio.alert-payload-labels", "", "Comma-separated keys of the alert's Labels-typed attribute exported as labels of incidentio_alert_info, as key[=label]; exported as alert_<label> (e.g. cluster,severity)")
+		labelsAttr   = flag.String("incidentio.alert-labels-attribute", "labels", "Name of the Labels-typed alert attribute --incidentio.alert-payload-labels reads from")
+		alertLimit   = flag.Int("incidentio.alert-info-limit", 1000, "Maximum incidentio_alert_info series (newest alerts kept); 0 for no limit")
+		incFields    = flag.String("incidentio.incident-fields", "", "Comma-separated incident custom field names exported by incidentio_incident_field_info")
 		logLevel     = flag.String("log.level", "info", "Log level: debug, info, warn, error")
 		showVersion  = flag.Bool("version", false, "Print version and exit")
 	)
@@ -95,6 +100,24 @@ func main() {
 		os.Exit(1)
 	}
 
+	taken := collector.ReservedAlertLabels()
+	alertAttributes, err := collector.ParseLabelMaps(*alertAttrs, taken)
+	if err != nil {
+		slog.Error("invalid --incidentio.alert-attributes", "err", err)
+		os.Exit(1)
+	}
+	alertPayloadLabels, err := collector.ParseLabelMaps(*alertLabels, taken)
+	if err != nil {
+		slog.Error("invalid --incidentio.alert-payload-labels", "err", err)
+		os.Exit(1)
+	}
+	var incidentFields []string
+	for f := range strings.SplitSeq(*incFields, ",") {
+		if f = strings.TrimSpace(f); f != "" {
+			incidentFields = append(incidentFields, f)
+		}
+	}
+
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(
 		collectors.NewGoCollector(),
@@ -126,6 +149,12 @@ func main() {
 		PollTimeout:  *pollTimeout,
 		Disabled:     disabledSources,
 		Version:      version,
+
+		AlertAttributes:    alertAttributes,
+		AlertPayloadLabels: alertPayloadLabels,
+		LabelsAttribute:    *labelsAttr,
+		AlertInfoLimit:     *alertLimit,
+		IncidentFields:     incidentFields,
 	})
 	reg.MustRegister(coll)
 

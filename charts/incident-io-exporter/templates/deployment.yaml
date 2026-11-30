@@ -49,6 +49,19 @@ spec:
             {{- with .Values.incidentio.disableSources }}
             - --incidentio.disable-sources={{ join "," . }}
             {{- end }}
+            {{- with .Values.incidentio.alertAttributes }}
+            - --incidentio.alert-attributes={{ join "," . }}
+            {{- end }}
+            {{- with .Values.incidentio.alertPayloadLabels }}
+            - --incidentio.alert-payload-labels={{ join "," . }}
+            {{- end }}
+            {{- with .Values.incidentio.alertLabelsAttribute }}
+            - --incidentio.alert-labels-attribute={{ . }}
+            {{- end }}
+            - --incidentio.alert-info-limit={{ .Values.incidentio.alertInfoLimit | int }}
+            {{- with .Values.incidentio.incidentFields }}
+            - --incidentio.incident-fields={{ join "," . }}
+            {{- end }}
           env:
             - name: INCIDENT_IO_API_KEY
               valueFrom:

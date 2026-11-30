@@ -14,7 +14,11 @@
 
 package collector
 
-import "github.com/prometheus/client_golang/prometheus"
+import (
+	"slices"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
 
 type descs struct {
 	// exporter
@@ -24,6 +28,9 @@ type descs struct {
 	incidents, incidentInfo, incidentCreated *prometheus.Desc
 	// alerts and heartbeats
 	alertsFiring, alertOldestFiring     *prometheus.Desc
+	alertInfo, alertCreated             *prometheus.Desc
+	alertInfoDropped                    *prometheus.Desc
+	incidentFieldInfo                   *prometheus.Desc
 	heartbeatExpired, heartbeatInterval *prometheus.Desc
 	// escalations (pages)
 	escalations, escalationCreated *prometheus.Desc
@@ -40,7 +47,11 @@ type descs struct {
 	followUps                                    *prometheus.Desc
 }
 
-func newDescs() descs {
+// alertInfoLabels are the fixed labels of incidentio_alert_info; the
+// configured attribute and payload labels follow them.
+var alertInfoLabels = []string{"alert_id", "alert_title", "alert_source", "alert_source_type", "alert_priority"}
+
+func newDescs(alertExtraLabels []string) descs {
 	d := func(name, help string, labels ...string) *prometheus.Desc {
 		return prometheus.NewDesc(namespace+"_"+name, help, labels, nil)
 	}
@@ -58,6 +69,11 @@ func newDescs() descs {
 
 		alertsFiring:      d("alerts_firing", "Firing alerts, by alert source.", "alert_source", "alert_source_type"),
 		alertOldestFiring: d("alert_oldest_firing_timestamp_seconds", "Unix creation time of the oldest firing alert, by alert source.", "alert_source", "alert_source_type"),
+		alertInfo: d("alert_info", "1 per firing alert, with the alert attributes and payload labels the exporter is configured to export (prefixed alert_).",
+			append(slices.Clone(alertInfoLabels), alertExtraLabels...)...),
+		alertCreated:      d("alert_created_timestamp_seconds", "Unix creation time of each firing alert (join with incidentio_alert_info on alert_id).", "alert_id"),
+		alertInfoDropped:  d("alert_info_dropped", "Firing alerts left out of incidentio_alert_info because of --incidentio.alert-info-limit."),
+		incidentFieldInfo: d("incident_field_info", "1 per value of the configured custom fields of each open incident (triage, live or paused).", "reference", "incident_field", "incident_field_value"),
 		heartbeatExpired:  d("heartbeat_expired", "1 if the heartbeat alert source has a firing alert (it missed its pings).", "alert_source"),
 		heartbeatInterval: d("heartbeat_interval_seconds", "Expected ping interval of the heartbeat alert source.", "alert_source"),
 
