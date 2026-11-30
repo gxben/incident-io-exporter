@@ -1,3 +1,9 @@
+## [1.1.0](https://github.com/gxben/incident-io-exporter/compare/v1.0.0...v1.1.0) (2026-11-30)
+
+### Features
+
+* per-alert series and incident custom fields ([866f405](https://github.com/gxben/incident-io-exporter/commit/866f40597dc0ff200ecfaaead7dc7bc4eb97dbc5))
+
 ## 1.0.0 (2026-11-26)
 
 ### Features
